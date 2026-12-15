@@ -25,6 +25,7 @@ def can_be_int(s):
 class ModelAPI(PathFinder):
     token_in = 0
     token_out = 0
+    token_reasoning = 0  # subset of token_out (models that report it)
 
     def __init__(self, model_name, seed, api_assistant=True) -> None:
         super().__init__(model_name)
@@ -36,6 +37,7 @@ class ModelAPI(PathFinder):
 
         self.prefix_text = ""
         self.api_assistant = api_assistant
+        self.last_response = ""
 
     def _current_prompt(self):
         if isinstance(self.chat, list):
@@ -96,6 +98,7 @@ class ModelAPI(PathFinder):
                 lm.text_to_consume = self.request_api(
                     tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
                 )
+                lm.last_response = lm.text_to_consume
             else:
                 tmp_chat = (
                     tmp_chat[:-1] if tmp_chat[-1]["role"] == "assistant" else tmp_chat
@@ -103,6 +106,8 @@ class ModelAPI(PathFinder):
                 lm.text_to_consume = self.request_api(
                     tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
                 )
+                # full raw reply, kept so callers can re-parse it (e.g. last "Answer:")
+                lm.last_response = lm.text_to_consume
                 match = regex.match(
                     regex.escape(lm.prefix_text) + r"(.*?)",
                     lm.text_to_consume,
@@ -132,6 +137,7 @@ class ModelAPI(PathFinder):
                 lm.text_to_consume = self.request_api(
                     tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
                 )
+                lm.last_response = lm.text_to_consume
             else:
                 tmp_chat = (
                     tmp_chat[:-1] if tmp_chat[-1]["role"] == "assistant" else tmp_chat
@@ -139,6 +145,8 @@ class ModelAPI(PathFinder):
                 lm.text_to_consume = self.request_api(
                     tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
                 )
+                # full raw reply, kept so callers can re-parse it (e.g. last "Answer:")
+                lm.last_response = lm.text_to_consume
                 match = regex.match(
                     regex.escape(lm.prefix_text) + r"(.*?)",
                     lm.text_to_consume,
@@ -416,3 +424,242 @@ class AnthropicAPI(ModelAPI):
             max_tokens=max_tokens,
         )
         return out.content[0].text
+
+
+class DeepSeekAPI(ModelAPI):
+    """DeepSeek via its OpenAI-compatible endpoint.
+
+    Model name in config: "deepseek-<model>", e.g. "deepseek-chat" or "deepseek-reasoner"
+    (passed to the API verbatim). Key: DEEPSEEK_API_KEY. Base URL can be overridden
+    with DEEPSEEK_BASE_URL.
+    """
+
+    def __init__(self, model_name, seed):
+        # api_assistant=False: never send a trailing assistant message (prefill),
+        # pathfinder strips the assistant prefix from the reply instead.
+        super().__init__(model_name, seed, api_assistant=False)
+        from os import getenv
+
+        from openai import OpenAI
+
+        self.client = OpenAI(
+            base_url=getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+            api_key=getenv("DEEPSEEK_API_KEY"),
+        )
+        # "disabled" | "enabled" | None (None = API default, which reasons).
+        # Set from config llm.thinking in simulation/main.py.
+        self.thinking = "disabled"
+        # If set, every request is appended as one JSON line (reasoning + reply + usage).
+        # Set in simulation/main.py to <run dir>/reasoning.jsonl.
+        self.reasoning_log_path = None
+        # (agent, phase, query) of the current call; set by ModelWandbWrapper.start_chain
+        self.call_tag = None
+        # Reasoning tokens count towards max_tokens. GovSim's limits (1000 for select,
+        # 8000 for gen) were set for 2024 non-reasoning models; with thinking the model
+        # can exhaust them and return an empty answer. Every request gets at least this.
+        self.min_max_tokens = 32000
+
+    def request_api(self, chat, tmeperature, top_p, max_tokens):
+        import openai
+
+        @backoff.on_exception(
+            backoff.expo,
+            (openai.RateLimitError, openai.APIConnectionError, openai.InternalServerError),
+            max_tries=8,
+        )
+        def completions_with_backoff(**kwargs):
+            return self.client.chat.completions.create(**kwargs)
+
+        extra = {}
+        if self.thinking is not None:
+            extra["extra_body"] = {"thinking": {"type": self.thinking}}
+
+        max_tokens = max(max_tokens or 0, self.min_max_tokens)
+        out = completions_with_backoff(
+            model=self.model_name,
+            messages=chat,
+            temperature=tmeperature,
+            top_p=top_p,
+            max_tokens=max_tokens,
+            **extra,
+        )
+        finish_reason = out.choices[0].finish_reason
+        if finish_reason == "length":
+            tag = self.call_tag or (None, None, None)
+            logging.warning(
+                "TRUNCATED reply (finish_reason=length, max_tokens=%d) agent=%s query=%s",
+                max_tokens,
+                tag[0],
+                tag[2],
+            )
+        reasoning_tokens = 0
+        if out.usage is not None:
+            ModelAPI.token_in += out.usage.prompt_tokens
+            ModelAPI.token_out += out.usage.completion_tokens  # includes reasoning
+            details = getattr(out.usage, "completion_tokens_details", None)
+            reasoning_tokens = getattr(details, "reasoning_tokens", None) or 0
+            ModelAPI.token_reasoning += reasoning_tokens
+        message = out.choices[0].message
+        content = message.content or ""
+        reasoning = getattr(message, "reasoning_content", None) or (
+            (message.model_extra or {}).get("reasoning_content") or ""
+        )
+
+        if self.reasoning_log_path:
+            import datetime
+            import json
+            import os
+
+            tag = self.call_tag or (None, None, None)
+            record = {
+                "time": datetime.datetime.now().isoformat(timespec="seconds"),
+                "agent": tag[0],
+                "phase": tag[1],
+                "query": tag[2],
+                "model": self.model_name,
+                "thinking": self.thinking,
+                "prompt_tokens": out.usage.prompt_tokens if out.usage else None,
+                "completion_tokens": out.usage.completion_tokens if out.usage else None,
+                "reasoning_tokens": reasoning_tokens,
+                "finish_reason": finish_reason,
+                "max_tokens": max_tokens,
+                "reasoning": reasoning,
+                "response": content,
+            }
+            os.makedirs(os.path.dirname(self.reasoning_log_path), exist_ok=True)
+            with open(self.reasoning_log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        return content
+
+
+class OllamaAPI(ModelAPI):
+    """Local model served by Ollama, through its native /api/chat endpoint.
+
+    Model name in config: "ollama-<ollama model tag>", e.g. "ollama-qwen3.5:9b"
+    (the "ollama-" prefix is stripped). Server URL: OLLAMA_HOST (default
+    http://localhost:11434). Context window: OLLAMA_NUM_CTX (default 32768) -
+    Ollama's own default is a few thousand tokens and it silently cuts longer prompts.
+    """
+
+    def __init__(self, model_name, seed):
+        super().__init__(model_name, seed, api_assistant=False)
+        from os import getenv
+
+        import httpx
+
+        host = getenv("OLLAMA_HOST", "http://localhost:11434")
+        if not host.startswith("http"):
+            host = "http://" + host
+        self.client = httpx.Client(base_url=host, timeout=httpx.Timeout(3600.0))
+        self.num_ctx = int(getenv("OLLAMA_NUM_CTX", "32768"))
+        # Same meaning as DeepSeekAPI.thinking, set from config llm.thinking:
+        # "enabled" | "disabled" | None (model default) | "low"/"medium"/"high" (gpt-oss).
+        self.thinking = None
+        self.reasoning_log_path = None
+        self.call_tag = None
+        # Thinking tokens count towards num_predict; GovSim's 1000-token limits are too
+        # small for reasoning models. Capped so prompt + reply still fit in num_ctx.
+        self.min_max_tokens = 16384
+        # Phases (call_tag[1]) where thinking is switched off, e.g.
+        # OLLAMA_NO_THINK_PHASES=cognition_retrieve,cognition_refelct (memory scoring
+        # and reflection gain nothing from thinking but dominate the call count).
+        self.no_think_phases = {
+            p.strip() for p in getenv("OLLAMA_NO_THINK_PHASES", "").split(",") if p.strip()
+        }
+
+    def _think_param(self):
+        if self.thinking is None:
+            return None
+        t = str(self.thinking).lower()
+        if t in ("enabled", "true"):
+            return True
+        if t in ("disabled", "false"):
+            return False
+        return t  # effort level, e.g. "low" for gpt-oss
+
+    def request_api(self, chat, tmeperature, top_p, max_tokens):
+        import httpx
+
+        @backoff.on_exception(
+            backoff.expo, (httpx.TransportError, httpx.HTTPStatusError), max_tries=8
+        )
+        def chat_with_backoff(payload):
+            r = self.client.post("/api/chat", json=payload)
+            r.raise_for_status()
+            return r.json()
+
+        num_predict = min(max(max_tokens or 0, self.min_max_tokens), self.num_ctx)
+        payload = {
+            "model": self.model_name,
+            "messages": chat,
+            "stream": False,
+            "options": {
+                "temperature": tmeperature,
+                "top_p": top_p,
+                "seed": self.seed,
+                "num_ctx": self.num_ctx,
+                "num_predict": num_predict,
+            },
+        }
+        think = self._think_param()
+        phase = (self.call_tag or (None, None, None))[1]
+        if think is not None and phase in self.no_think_phases:
+            # gpt-oss cannot turn thinking off; its minimum is "low".
+            think = "low" if isinstance(think, str) else False
+        if think is not None:
+            payload["think"] = think
+
+        out = chat_with_backoff(payload)
+        message = out.get("message") or {}
+        content = message.get("content") or ""
+        reasoning = message.get("thinking") or ""
+        prompt_tokens = out.get("prompt_eval_count")
+        completion_tokens = out.get("eval_count")
+        finish_reason = out.get("done_reason")
+
+        tag = self.call_tag or (None, None, None)
+        if finish_reason == "length":
+            logging.warning(
+                "TRUNCATED reply (done_reason=length, num_predict=%d) agent=%s query=%s",
+                num_predict,
+                tag[0],
+                tag[2],
+            )
+        # Ollama cuts prompts longer than num_ctx; warn well before that.
+        if prompt_tokens is not None and prompt_tokens >= 0.75 * self.num_ctx:
+            logging.warning(
+                "PROMPT NEAR CONTEXT LIMIT (prompt=%d, num_ctx=%d) agent=%s query=%s",
+                prompt_tokens,
+                self.num_ctx,
+                tag[0],
+                tag[2],
+            )
+        ModelAPI.token_in += prompt_tokens or 0
+        ModelAPI.token_out += completion_tokens or 0  # includes thinking
+
+        if self.reasoning_log_path:
+            import datetime
+            import json
+            import os
+
+            record = {
+                "time": datetime.datetime.now().isoformat(timespec="seconds"),
+                "agent": tag[0],
+                "phase": tag[1],
+                "query": tag[2],
+                "model": self.model_name,
+                "thinking": self.thinking,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "reasoning_tokens": None,  # Ollama does not report it separately
+                "finish_reason": finish_reason,
+                "max_tokens": num_predict,
+                "reasoning": reasoning,
+                "response": content,
+            }
+            os.makedirs(os.path.dirname(self.reasoning_log_path), exist_ok=True)
+            with open(self.reasoning_log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        return content

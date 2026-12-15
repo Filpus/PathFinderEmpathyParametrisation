@@ -2,7 +2,15 @@ import torch
 from accelerate import infer_auto_device_map
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-from .api import AnthropicAPI, AzureOpenAIAPI, MistralAPI, OpenAIAPI, OpenRouter
+from .api import (
+    AnthropicAPI,
+    AzureOpenAIAPI,
+    DeepSeekAPI,
+    MistralAPI,
+    OllamaAPI,
+    OpenAIAPI,
+    OpenRouter,
+)
 from .chat import (
     ChatML,
     Cohere,
@@ -20,6 +28,11 @@ from .model import Model
 
 
 def get_api_model(name, seed):
+    # Checked first: local tags can contain "gpt", "mistral", "deepseek"...
+    if name.lower().startswith("ollama-"):
+        return OllamaAPI(name[len("ollama-") :], seed)
+    if "deepseek" in name.lower():
+        return DeepSeekAPI(name, seed)
     if "z-gpt" in name.lower():
         return AzureOpenAIAPI(name, seed)
     if "gpt" in name.lower():
