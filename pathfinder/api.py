@@ -76,6 +76,9 @@ class ModelAPI(PathFinder):
         # "disabled" | "enabled" | None (None = API default, which reasons).
         # Set from config llm.thinking in simulation/main.py.
         self.thinking = "disabled"
+        # True: never send temperature / top_p, so every call uses the provider's own
+        # settings. Set in simulation/main.py when llm.temperature is null.
+        self.provider_sampling = False
         # D6b: state the consequence of a second truncation in the retry note.
         # Set from config llm.truncation_pressure in simulation/main.py.
         self.truncation_pressure = True
@@ -167,6 +170,12 @@ class ModelAPI(PathFinder):
     def request_api(self, chat, tmeperature, top_p, max_tokens):
         """Send one request, return the reply text. Must set self.last_truncated."""
         raise NotImplementedError
+
+    def _sampling(self, temperature, top_p):
+        """temperature / top_p to send with a request; empty = provider's settings."""
+        if self.provider_sampling:
+            return {}
+        return {"temperature": temperature, "top_p": top_p}
 
     def _count_usage(self, prompt_tokens, completion_tokens, reasoning_tokens=0):
         """Add one request's usage to the run-wide class counters."""
@@ -422,7 +431,7 @@ class OpenAIAPI(ModelAPI):
             max_output_tokens=max_tokens,  # includes reasoning tokens
         )
         if self.thinking == "disabled":
-            kwargs.update(reasoning={"effort": "none"}, temperature=tmeperature, top_p=top_p)
+            kwargs.update(reasoning={"effort": "none"}, **self._sampling(tmeperature, top_p))
         else:
             kwargs["reasoning"] = {"summary": "auto"}
         out = responses_with_backoff(**kwargs)
@@ -501,8 +510,7 @@ class OpenRouter(ModelAPI):
         out = completions_with_backoff(
             model=self.model_name,
             messages=chat,
-            temperature=tmeperature,
-            top_p=top_p,
+            **self._sampling(tmeperature, top_p),
             seed=self.seed,
             max_tokens=max_tokens,
         )
@@ -841,8 +849,7 @@ class DeepSeekAPI(ModelAPI):
         out = completions_with_backoff(
             model=self.model_name,
             messages=chat,
-            temperature=tmeperature,
-            top_p=top_p,
+            **self._sampling(tmeperature, top_p),
             max_tokens=max_tokens,
             **extra,
         )
@@ -992,8 +999,7 @@ class OllamaAPI(ModelAPI):
             "messages": chat,
             "stream": False,
             "options": {
-                "temperature": tmeperature,
-                "top_p": top_p,
+                **self._sampling(tmeperature, top_p),
                 "seed": self.seed,
                 "num_ctx": self.num_ctx,
                 "num_predict": num_predict,
