@@ -805,6 +805,15 @@ class DeepSeekAPI(ModelAPI):
             api_key=getenv("DEEPSEEK_API_KEY"),
         )
 
+    def _thinking_body(self):
+        """Request field that switches thinking on or off."""
+        return {"thinking": {"type": self.thinking}}
+
+    def _reasoning_text(self, message):
+        return getattr(message, "reasoning_content", None) or (
+            (message.model_extra or {}).get("reasoning_content") or ""
+        )
+
     def request_api(self, chat, tmeperature, top_p, max_tokens):
         import openai
 
@@ -827,7 +836,7 @@ class DeepSeekAPI(ModelAPI):
 
         extra = {}
         if self.thinking is not None:
-            extra["extra_body"] = {"thinking": {"type": self.thinking}}
+            extra["extra_body"] = self._thinking_body()
 
         out = completions_with_backoff(
             model=self.model_name,
@@ -849,9 +858,7 @@ class DeepSeekAPI(ModelAPI):
             )
         message = out.choices[0].message
         content = message.content or ""
-        reasoning = getattr(message, "reasoning_content", None) or (
-            (message.model_extra or {}).get("reasoning_content") or ""
-        )
+        reasoning = self._reasoning_text(message)
         self._log_request(
             prompt_tokens=out.usage.prompt_tokens if out.usage else None,
             completion_tokens=out.usage.completion_tokens if out.usage else None,
@@ -878,6 +885,43 @@ def _ollama_error_is_transient(e):
     if isinstance(e, httpx.TimeoutException):
         return isinstance(e, httpx.ConnectTimeout)
     return isinstance(e, httpx.TransportError)
+
+
+class VLLMServerAPI(DeepSeekAPI):
+    """Open model served by a vLLM server (OpenAI-compatible endpoint).
+
+    Model name in config: "vllm-<served model name>", e.g. "vllm-Qwen/Qwen3.6-27B-FP8"
+    (the "vllm-" prefix is stripped). Server URL: VLLM_BASE_URL (default
+    http://localhost:8000/v1). Start the server with a reasoning parser
+    (e.g. --reasoning-parser qwen3), otherwise the thinking stays in the reply text.
+    Requests, retries and logging are the same as for DeepSeek.
+    """
+
+    def __init__(self, model_name, seed):
+        ModelAPI.__init__(self, model_name, seed, api_assistant=False)
+        from os import getenv
+
+        from openai import OpenAI
+
+        # One long reply can take more than the client's default 10 minutes.
+        self.client = OpenAI(
+            base_url=getenv("VLLM_BASE_URL", "http://localhost:8000/v1"),
+            api_key="unused",
+            timeout=7200.0,
+            max_retries=0,  # retries are done in request_api
+        )
+
+    def _thinking_body(self):
+        return {"chat_template_kwargs": {"enable_thinking": self.thinking == "enabled"}}
+
+    def _reasoning_text(self, message):
+        # vLLM renamed the field from reasoning_content to reasoning
+        extra = message.model_extra or {}
+        return (
+            getattr(message, "reasoning", None)
+            or extra.get("reasoning")
+            or super()._reasoning_text(message)
+        )
 
 
 class OllamaAPI(ModelAPI):

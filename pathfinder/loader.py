@@ -10,6 +10,7 @@ from .api import (
     OllamaAPI,
     OpenAIAPI,
     OpenRouter,
+    VLLMServerAPI,
 )
 from .chat import (
     ChatML,
@@ -34,6 +35,8 @@ def get_api_model(name, seed):
     # Checked first: local tags can contain "gpt", "mistral", "deepseek"...
     if name.lower().startswith("ollama-"):
         return OllamaAPI(name[len("ollama-") :], seed)
+    if name.lower().startswith("vllm-"):
+        return VLLMServerAPI(name[len("vllm-") :], seed)
     if "deepseek" in name.lower():
         return DeepSeekAPI(name, seed)
     if "z-gpt" in name.lower():
