@@ -83,6 +83,9 @@ class ModelAPI(PathFinder):
         self.last_truncated = False
         # 1 or 2: which attempt request_api is serving (for reasoning logs)
         self.attempt = 1
+        # Month of the game the current call belongs to (for reasoning logs); set by the
+        # simulation before each step, None when the caller does not set it.
+        self.call_round = None
         # If set, every request is appended as one JSON line (reply + usage [+ reasoning]).
         # Set in simulation/main.py to <run dir>/reasoning.jsonl.
         self.reasoning_log_path = None
@@ -206,6 +209,7 @@ class ModelAPI(PathFinder):
             "agent": tag[0],
             "phase": tag[1],
             "query": tag[2],
+            "round": getattr(self, "call_round", None),
             "model": self.model_name,
             "thinking": self.thinking,
             "prompt_tokens": prompt_tokens,
@@ -860,6 +864,22 @@ class DeepSeekAPI(ModelAPI):
         return content
 
 
+def _ollama_error_is_transient(e):
+    """Retry only what a new request can fix: connection problems, 429 and 5xx.
+
+    A read/write timeout means the model is still generating (or too slow): repeating
+    the request would only repeat the wait, so it stops the run like an API error.
+    """
+    import httpx
+
+    if isinstance(e, httpx.HTTPStatusError):
+        code = e.response.status_code
+        return code == 429 or code >= 500
+    if isinstance(e, httpx.TimeoutException):
+        return isinstance(e, httpx.ConnectTimeout)
+    return isinstance(e, httpx.TransportError)
+
+
 class OllamaAPI(ModelAPI):
     """Local model served by Ollama, through its native /api/chat endpoint.
 
@@ -867,6 +887,8 @@ class OllamaAPI(ModelAPI):
     (the "ollama-" prefix is stripped). Server URL: OLLAMA_HOST (default
     http://localhost:11434). Context window: OLLAMA_NUM_CTX (default 32768) -
     Ollama's own default is a few thousand tokens and it silently cuts longer prompts.
+    Time limit of one request: OLLAMA_TIMEOUT in seconds (default 3600); a request
+    that runs past it is not retried (see _ollama_error_is_transient).
     """
 
     def __init__(self, model_name, seed):
@@ -878,7 +900,8 @@ class OllamaAPI(ModelAPI):
         host = getenv("OLLAMA_HOST", "http://localhost:11434")
         if not host.startswith("http"):
             host = "http://" + host
-        self.client = httpx.Client(base_url=host, timeout=httpx.Timeout(3600.0))
+        self.timeout = float(getenv("OLLAMA_TIMEOUT", "3600"))
+        self.client = httpx.Client(base_url=host, timeout=httpx.Timeout(self.timeout))
         self.num_ctx = int(getenv("OLLAMA_NUM_CTX", "32768"))
         # Same meaning as DeepSeekAPI.thinking, set from config llm.thinking:
         # "enabled" | "disabled" | None (model default) | "low"/"medium"/"high" (gpt-oss).
@@ -909,7 +932,10 @@ class OllamaAPI(ModelAPI):
         import httpx
 
         @backoff.on_exception(
-            backoff.expo, (httpx.TransportError, httpx.HTTPStatusError), max_tries=8
+            backoff.expo,
+            (httpx.TransportError, httpx.HTTPStatusError),
+            max_tries=8,
+            giveup=lambda e: not _ollama_error_is_transient(e),
         )
         def chat_with_backoff(payload):
             r = self.client.post("/api/chat", json=payload)
@@ -977,6 +1003,7 @@ class OllamaAPI(ModelAPI):
                 "agent": tag[0],
                 "phase": tag[1],
                 "query": tag[2],
+                "round": getattr(self, "call_round", None),
                 "model": self.model_name,
                 "thinking": self.thinking,
                 "prompt_tokens": prompt_tokens,
