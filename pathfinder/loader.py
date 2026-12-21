@@ -28,6 +28,9 @@ from .model import Model
 
 
 def get_api_model(name, seed):
+    # OpenRouter first: its model names contain "gpt", "deepseek", "claude", ...
+    if name.lower().startswith("openrouter-"):
+        return OpenRouter(name[len("openrouter-") :], seed)
     # Checked first: local tags can contain "gpt", "mistral", "deepseek"...
     if name.lower().startswith("ollama-"):
         return OllamaAPI(name[len("ollama-") :], seed)
@@ -41,9 +44,6 @@ def get_api_model(name, seed):
         return MistralAPI(name, seed)
     elif "claude" in name.lower():
         return AnthropicAPI(name, seed)
-    elif "openrouter" in name.lower():
-        name = name.replace("openrouter-", "")
-        return OpenRouter(name, seed)
     else:
         raise ValueError(f"Unknown model name {name}")
 
