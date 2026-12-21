@@ -944,6 +944,8 @@ class OllamaAPI(ModelAPI):
         prompt_tokens = out.get("prompt_eval_count")
         completion_tokens = out.get("eval_count")
         finish_reason = out.get("done_reason")
+        # Read by ModelAPI._request_with_retry: a cut-off reply is retried once.
+        self.last_truncated = finish_reason == "length"
 
         tag = self.call_tag or (None, None, None)
         if finish_reason == "length":
@@ -982,6 +984,7 @@ class OllamaAPI(ModelAPI):
                 "reasoning_tokens": None,  # Ollama does not report it separately
                 "finish_reason": finish_reason,
                 "max_tokens": num_predict,
+                "attempt": self.attempt,
                 "reasoning": reasoning,
                 "response": content,
             }
